@@ -30,30 +30,51 @@ object ApkInstaller {
      * ZipFile lee el directorio central (autoritativo) en vez de ir
      * adivinando límites de cada entrada sobre la marcha, así que es la
      * forma robusta de abrir un zip real ya en disco.
+     *
+     * Antes de confirmar la sesión revisa el APK base: que sea de
+     * [expectedPackage] y que esté firmado por alguno de [trustedCerts] (ver
+     * [ApkVerification]); si no, tira [BundleVerificationException] y no
+     * instala nada. Cada entrada se copia primero al cacheDir de la app, así
+     * lo que se revisa es exactamente lo que se instala. Los splits no hace
+     * falta revisarlos uno por uno: PackageInstaller rechaza la sesión entera
+     * si algún APK no tiene el mismo paquete y la misma firma que el base.
      */
-    fun installBundle(context: Context, bundleFile: File) {
-        withSession(context) { s ->
+    fun installBundle(context: Context, bundleFile: File, expectedPackage: String, trustedCerts: Set<String>) {
+        val packageManager = context.packageManager
+        withSession(context, expectedPackage) { s ->
+            var baseVerified = false
             ZipFile(bundleFile).use { zip ->
                 var index = 0
                 val entries = zip.entries()
                 while (entries.hasMoreElements()) {
                     val entry = entries.nextElement()
-                    if (!entry.isDirectory && entry.name.endsWith(".apk")) {
+                    if (entry.isDirectory || !entry.name.endsWith(".apk")) continue
+                    val copy = File(context.cacheDir, "bundle_entry.apk")
+                    try {
+                        zip.getInputStream(entry).use { input -> copy.outputStream().use { input.copyTo(it) } }
+                        ApkVerification.readArchive(packageManager, copy)?.let { apk ->
+                            ApkVerification.check(apk, expectedPackage, trustedCerts)
+                            baseVerified = true
+                        }
                         val name = "split_${index++}_${entry.name.substringAfterLast('/')}"
-                        val length = if (entry.size >= 0) entry.size else -1
-                        s.openWrite(name, 0, length).use { out ->
-                            zip.getInputStream(entry).use { it.copyTo(out) }
+                        s.openWrite(name, 0, copy.length()).use { out ->
+                            copy.inputStream().use { it.copyTo(out) }
                             s.fsync(out)
                         }
+                    } finally {
+                        copy.delete()
                     }
                 }
+            }
+            if (!baseVerified) {
+                throw BundleVerificationException("el archivo no trae el APK principal de la app")
             }
         }
     }
 
     /** Un .apk suelto (se usa para la autoactualización de esta misma app). */
     fun installSingleApk(context: Context, apkFile: File) {
-        withSession(context) { s ->
+        withSession(context, context.packageName) { s ->
             s.openWrite("base.apk", 0, apkFile.length()).use { out ->
                 apkFile.inputStream().use { it.copyTo(out) }
                 s.fsync(out)
@@ -61,14 +82,31 @@ object ApkInstaller {
         }
     }
 
-    private inline fun withSession(context: Context, write: (PackageInstaller.Session) -> Unit) {
+    /**
+     * Con setAppPackageName, PackageInstaller rechaza cualquier APK que no
+     * sea de [expectedPackage]: un archivo de otra app no puede terminar
+     * instalado como una app nueva, con el diálogo del sistema como única
+     * barrera. Si preparar la sesión falla, se abandona en vez de dejarla
+     * ocupando espacio.
+     */
+    private inline fun withSession(
+        context: Context,
+        expectedPackage: String,
+        write: (PackageInstaller.Session) -> Unit,
+    ) {
         val packageInstaller = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(expectedPackage)
         val sessionId = packageInstaller.createSession(params)
         val session = packageInstaller.openSession(sessionId)
 
         session.use { s ->
-            write(s)
+            try {
+                write(s)
+            } catch (e: Exception) {
+                s.abandon()
+                throw e
+            }
             val intent = Intent(ACTION_INSTALL_RESULT).setPackage(context.packageName)
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
             val pendingIntent = PendingIntent.getBroadcast(context, sessionId, intent, flags)

@@ -22,6 +22,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import java.io.File
 
 const val FLOW_PACKAGE = "ar.com.flow.androidtv"
@@ -319,15 +320,19 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(installReceiver, IntentFilter(ApkInstaller.ACTION_INSTALL_RESULT), Context.RECEIVER_NOT_EXPORTED)
-            registerReceiver(downloadReceiver, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), Context.RECEIVER_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(installReceiver, IntentFilter(ApkInstaller.ACTION_INSTALL_RESULT))
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(downloadReceiver, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE))
-        }
+        // installReceiver abre con startActivity la Intent que trae el resultado:
+        // tiene que ser privado también en Android < 13 (todos los Fire OS), si no
+        // cualquier app del aparato podría mandarle un resultado falso con la
+        // Intent que quisiera. ContextCompat lo cierra con un permiso de firma.
+        ContextCompat.registerReceiver(
+            this, installReceiver, IntentFilter(ApkInstaller.ACTION_INSTALL_RESULT), ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        // El fin de descarga lo avisa DownloadManager (otro proceso): tiene que
+        // poder entrar. Un aviso falso no hace daño: solo dispara una consulta
+        // del estado real de la descarga.
+        ContextCompat.registerReceiver(
+            this, downloadReceiver, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), ContextCompat.RECEIVER_EXPORTED
+        )
     }
 
     override fun onStop() {
@@ -437,8 +442,10 @@ class MainActivity : Activity() {
                 val installed = installedFlowVersion()
                 showSearching(false)
                 runOnUiThread {
-                    if (installed == versionName) {
-                        setStatus("Ya tenés la última versión ($versionName)")
+                    // Por número y no por texto: si la fuente está atrasada respecto
+                    // de lo instalado, no se ofrece "actualizar" a una versión más vieja.
+                    if (installed != null && !isNewerVersion(versionName, installed)) {
+                        setStatus("Ya tenés la última versión ($installed)")
                         showOpenFlowButton()
                     } else {
                         setStatus("Versión $versionName disponible (instalada: ${installed ?: "ninguna"})")
@@ -495,6 +502,12 @@ class MainActivity : Activity() {
             setStatus("Probando con ${source.name}...")
             source.checkLatestVersion(object : ApkSourceClient.VersionCallback {
                 override fun onVersion(versionName: String) {
+                    val installed = installedFlowVersion()
+                    if (installed != null && !isNewerVersion(versionName, installed)) {
+                        // Esta fuente no tiene nada más nuevo que lo instalado.
+                        downloadFrom(index + 1, isRetryAfterFailure = true)
+                        return
+                    }
                     setStatus("Buscando el link de descarga en ${source.name}...")
                     source.downloadLatest(downloadCallback)
                 }
@@ -520,16 +533,30 @@ class MainActivity : Activity() {
 
     private fun installDownloadedFile() {
         val file = File(getExternalFilesDir(null), DOWNLOAD_FILE_NAME)
-        try {
-            installingSelfUpdate = false
-            ApkInstaller.installBundle(this, file)
-        } catch (e: Exception) {
-            setStatus("Error al preparar la instalación: ${e.message}")
-        } finally {
+        installingSelfUpdate = false
+        val sourceIndex = activeSourceIndex
+        val trustedCerts = ApkVerification.trustedFlowCerts(packageManager)
+        // Copiar y revisar ~50 MB tarda unos segundos en un Fire TV: se hace
+        // fuera del hilo principal para que la pantalla no se congele.
+        Thread {
+            try {
+                ApkInstaller.installBundle(this, file, FLOW_PACKAGE, trustedCerts)
+            } catch (e: BundleVerificationException) {
+                // La fuente sirvió algo que no es Flow firmado por Telecom: no se
+                // instala, y se prueba con la siguiente como con una descarga fallida.
+                file.delete()
+                runOnUiThread {
+                    setStatus("Lo que bajó de ${sources[sourceIndex].name} no pasó el control de seguridad (${e.message}).")
+                    downloadFrom(sourceIndex + 1, isRetryAfterFailure = true)
+                }
+                return@Thread
+            } catch (e: Exception) {
+                setStatus("Error al preparar la instalación: ${e.message}")
+            }
             // Para acá, el contenido ya se copió a la sesión de PackageInstaller
             // (o falló al hacerlo): el archivo descargado no hace más falta.
             file.delete()
-        }
+        }.start()
     }
 
     // --- Autoactualización de esta misma app ---
@@ -550,18 +577,6 @@ class MainActivity : Activity() {
                 selfUpdateButton.setOnClickListener { onSelfUpdateClicked() }
             }
         })
-    }
-
-    /** Compara versiones tipo "1.10.2" por partes numéricas — "1.9" no puede ganarle a "1.10" comparando como texto. */
-    private fun isNewerVersion(remote: String, local: String): Boolean {
-        val r = remote.split(".").map { it.toIntOrNull() ?: 0 }
-        val l = local.split(".").map { it.toIntOrNull() ?: 0 }
-        for (i in 0 until maxOf(r.size, l.size)) {
-            val rv = r.getOrElse(i) { 0 }
-            val lv = l.getOrElse(i) { 0 }
-            if (rv != lv) return rv > lv
-        }
-        return false
     }
 
     private fun onSelfUpdateClicked() {
