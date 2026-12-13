@@ -66,10 +66,12 @@ la instala, sin salir de la app.
 
 **¿De dónde saca la actualización de Flow?** De
 [APKMirror](https://www.apkmirror.com), un sitio conocido de mirrors de
-APKs de Android. La app instala la actualización con `PackageInstaller`,
-el mismo mecanismo que usa `adb install`: si la firma no coincidiera con
-tu Flow instalado, Android directamente rechaza la instalación en vez de
-romper nada.
+APKs de Android. Antes de instalar, la app revisa que el archivo sea Flow
+(`ar.com.flow.androidtv`) y que esté firmado por Telecom, o por la misma
+clave que tu Flow instalado; si no, no lo instala y prueba con la
+siguiente fuente. Después instala con `PackageInstaller`, el mismo
+mecanismo que usa `adb install`, que además rechaza cualquier
+actualización con una firma distinta a la de tu Flow.
 
 **¿Reemplaza a Downloader?** No del todo: Downloader (o algo parecido)
 sigue haciendo falta **una sola vez**, para instalar el propio
@@ -83,7 +85,8 @@ de un modelo puntual.
 
 **¿Y si Flow no está instalado todavía?** También sirve: detecta que no
 está, y "Descargar e instalar" hace una instalación nueva en vez de una
-actualización.
+actualización. Como todavía no hay un Flow contra el cual comparar, la
+firma se compara con el certificado de Telecom que trae la app.
 
 ## Para quien quiera compilarla desde el código
 
@@ -95,6 +98,10 @@ gradlew.bat assembleDebug
 ```
 
 El APK queda en `app/build/outputs/apk/debug/app-debug.apk`.
+
+Tests: `gradlew.bat test` corre los de la JVM (comparación de versiones y
+control de firma) y `gradlew.bat connectedAndroidTest` los del instalador,
+contra un emulador o un aparato conectado.
 
 ### Instalar por ADB (para desarrollo)
 
@@ -158,7 +165,14 @@ siempre dice en qué fuente está probando.
   para que el bundle de APKCombo, comprimido distinto al de APKMirror,
   no se corrompiera al copiarlo) y se instalan todas las entradas `.apk`
   en una sola sesión de `PackageInstaller`, igual que hace
-  `adb install-multiple`.
+  `adb install-multiple`. La sesión queda atada al paquete esperado
+  (`setAppPackageName`), así que un archivo de otra app nunca se instala
+  como una app nueva; vale también para la autoactualización.
+- `ApkVerification.kt`: antes de confirmar la sesión, revisa que el APK
+  base del bundle sea `ar.com.flow.androidtv` y que su certificado sea el
+  de Telecom (`FLOW_CERT_SHA256`) o el del Flow instalado. Los splits no
+  hace falta revisarlos uno por uno: `PackageInstaller` rechaza la sesión
+  si alguno no tiene el mismo paquete y la misma firma que el base.
 - `SelfUpdateChecker.kt`: chequea si esta misma app tiene una versión
   nueva publicada en este repositorio (API de GitHub, sin scraping) y, si
   hay, ofrece bajarla e instalarla — con el mismo `PackageInstaller` que
@@ -197,10 +211,11 @@ cualquiera de los dos caminos sin duplicar la instalación.
   para la etapa de descarga, `onChallenge()` es el gancho para mostrar el
   WebView en pantalla y que se resuelva con el control remoto — hoy no hizo
   falta.
-- **La firma tiene que coincidir:** si algún día Flow deja de estar en
-  APKMirror con la misma firma que la versión instalada (por ejemplo, si
-  Telecom empieza a firmar distinto), la instalación va a fallar con un
-  error de Android (no de esta app) en vez de actualizar.
+- **La firma tiene que coincidir:** si algún día Telecom empieza a firmar
+  Flow con otra clave sin rotación (APK Signature Scheme v3), la app no lo
+  va a instalar y va a decir que no pasó el control de seguridad. En ese
+  caso hay que actualizar `FLOW_CERT_SHA256` en `ApkVerification.kt`, y
+  Android igual va a pedir desinstalar el Flow viejo.
 
 ## Aviso legal
 
